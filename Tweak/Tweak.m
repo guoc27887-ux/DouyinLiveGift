@@ -117,7 +117,7 @@ static NSString *DLImageURLString(id imageObj) {
     if (!imageObj) return nil;
     NSString *s = DLToString(imageObj);
     if (s) return s;
-    id urlList = DLPick(imageObj, @[@"urlList", @"urls", @"url_list", @"imageUrlList"]);
+    id urlList = DLPick(imageObj, @[@"URLListArray", @"urlList", @"urls", @"url_list", @"imageUrlList"]);
     if ([urlList isKindOfClass:[NSArray class]] && [urlList count]) {
         NSString *u = DLToString([urlList firstObject]);
         if (u) return u;
@@ -126,6 +126,11 @@ static NSString *DLImageURLString(id imageObj) {
 }
 
 #pragma mark - fake gift dispatch
+
+// Captured live-room gift animation store (IESLiveRebornGiftAnimationStore),
+// filled by the capture hooks below; weak so a dead room's store zeroes out.
+static __weak id gGiftAnimStore;
+static BOOL gOurStoreDispatch = NO;
 
 static NSMutableDictionary<NSNumber *, NSMutableDictionary *> *gCombo; // giftID -> {total, last}
 
@@ -196,17 +201,39 @@ static void DLDispatchFakeGift(NSNumber *giftID, long long count, id config) {
     DLLogAlways(@"[fake] dispatch giftID=%@ count=%lld combo=%lld title=%@ icon=%@ price=%lld toUser=%@",
                 giftID, count, comboTotal, title ?: @"-", icon ? @"<url>" : @"-", price, toUserID ?: @"-");
 
-    @try {
-        id impl = [[implCls alloc] init];
-        SEL sel = NSSelectorFromString(@"callWithParamModel:completionHandler:");
-        if ([impl respondsToSelector:sel]) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(impl, sel, model, nil);
-            DLLogAlways(@"[fake] callWithParamModel sent");
-        } else {
-            DLLogAlways(@"[fake] impl does not respond to callWithParamModel:completionHandler:");
+    // v0.2.0: deliver the model to the live room's own gift animation store.
+    // Up to v0.1.4 the model went to a self-alloc'd
+    // IESLiveCreateFakeGiftViewMethodImpl (a JSBridge shim) which accepted
+    // the call but never displayed anything (user-confirmed: no effect on
+    // screen). The room store's -dispatchFakeGiftViewWithModel: is the
+    // channel the reference tweak uses; the store instance is captured by
+    // the hooks further below.
+    id store = gGiftAnimStore;
+    SEL storeSel = NSSelectorFromString(@"dispatchFakeGiftViewWithModel:");
+    if (store && [store respondsToSelector:storeSel]) {
+        @try {
+            gOurStoreDispatch = YES;
+            ((void (*)(id, SEL, id))objc_msgSend)(store, storeSel, model);
+            gOurStoreDispatch = NO;
+            DLLogAlways(@"[fake] dispatched via room GiftAnimationStore");
+        } @catch (NSException *e) {
+            gOurStoreDispatch = NO;
+            DLLogAlways(@"[fake] store dispatch exception: %@", e);
         }
-    } @catch (NSException *e) {
-        DLLogAlways(@"[fake] dispatch exception: %@", e);
+    } else {
+        DLLogAlways(@"[fake] no room store captured yet, JSB fallback (known: no display)");
+        @try {
+            id impl = [[implCls alloc] init];
+            SEL sel = NSSelectorFromString(@"callWithParamModel:completionHandler:");
+            if ([impl respondsToSelector:sel]) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(impl, sel, model, nil);
+                DLLogAlways(@"[fake] callWithParamModel sent");
+            } else {
+                DLLogAlways(@"[fake] impl does not respond to callWithParamModel:completionHandler:");
+            }
+        } @catch (NSException *e) {
+            DLLogAlways(@"[fake] dispatch exception: %@", e);
+        }
     }
 
     // Bookkeeping: virtual balance + session contribution.
@@ -220,84 +247,6 @@ static void DLDispatchFakeGift(NSNumber *giftID, long long count, id config) {
     }
 }
 
-
-#pragma mark - v0.1.2 probe (learn the real dispatch route)
-
-static void DLProbeDispatchRoute(id config) {
-    static BOOL done = NO;
-    if (done) return;
-    done = YES;
-    // v0.1.3: step markers + @try so a crash in the probe leaves a trail
-    // (v0.1.2 crashed the app on gift send; probe is the only new code in
-    // that path, and its log was lost because logging was per-session).
-    DLLogAlways(@"[probe] start");
-    @try {
-        // gift struct dump
-        id gift = DLGet(config, @"gift");
-        DLDumpOnce(gift, @"gift-struct");
-        DLLogAlways(@"[probe] gift dump done");
-        // toUsers[0] dump
-        id toUsers = DLGet(config, @"toUsers");
-        if ([toUsers isKindOfClass:[NSArray class]] && [toUsers count]) DLDumpOnce([toUsers firstObject], @"toUser");
-        DLLogAlways(@"[probe] toUser dump done");
-    } @catch (id e) {
-        DLLogAlways(@"[probe] sync stage exception: %@", e);
-    }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        DLLogAlways(@"[probe] scan begin");
-        @try {
-            // v0.1.4: NAME-FIRST scan. v0.1.2/v0.1.3 introspected the method
-            // lists of all ~232k classes and the app died mid-scan (log stops
-            // right after "scan begin", "scan done" never appears). Now only
-            // class names are compared for every class (cheap, no
-            // realization), and method lists are copied solely for the
-            // handful of name-matched candidates.
-            NSMutableString *owners = [NSMutableString stringWithString:@"[probe] dispatchFakeGiftViewWithModel: owners:"];
-            NSMutableString *fakeClasses = [NSMutableString stringWithString:@"[probe] gift-route candidate classes:"];
-            SEL targetSel = NSSelectorFromString(@"dispatchFakeGiftViewWithModel:");
-            int total = objc_getClassList(NULL, 0);
-            if (total > 0) {
-                Class *classes = (Class *)malloc(sizeof(Class) * total);
-                total = objc_getClassList(classes, total);
-                for (int i = 0; i < total; i++) {
-                    const char *name = class_getName(classes[i]);
-                    if (!name) continue;
-                    NSString *clsName = @(name);
-                    if (![clsName containsString:@"FakeGift"] &&
-                        ![clsName containsString:@"RebornGift"] &&
-                        ![clsName containsString:@"GiftAnimation"]) continue;
-                    unsigned int mc = 0;
-                    Method *methods = class_copyMethodList(classes[i], &mc);
-                    NSMutableArray *sels = [NSMutableArray array];
-                    BOOL isInstanceOwner = NO;
-                    for (unsigned int j = 0; j < mc; j++) {
-                        SEL s = method_getName(methods[j]);
-                        if (s == targetSel) isInstanceOwner = YES;
-                        [sels addObject:NSStringFromSelector(s)];
-                    }
-                    if (methods) free(methods);
-                    unsigned int imc = 0;
-                    Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
-                    BOOL isClassOwner = NO;
-                    for (unsigned int j = 0; j < imc; j++) {
-                        SEL s = method_getName(imethods[j]);
-                        if (s == targetSel) isClassOwner = YES;
-                        [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(s)]];
-                    }
-                    if (imethods) free(imethods);
-                    if (isInstanceOwner || isClassOwner) [owners appendFormat:@" %@", clsName];
-                    [fakeClasses appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
-                }
-                free(classes);
-            }
-            DLLogAlways(@"%@", owners);
-            DLLogAlways(@"%@", fakeClasses);
-        } @catch (id e) {
-            DLLogAlways(@"[probe] scan exception: %@", e);
-        }
-        DLLogAlways(@"[probe] scan done");
-    });
-}
 
 #pragma mark - gift send hook
 
@@ -313,7 +262,6 @@ static void hook_API_sendGift(id self, SEL _cmd, id giftId, id config, long long
         return;
     }
     DLLogAlways(@"[send] INTERCEPTED giftID=%@ count=%lld sendType=%lld sendScene=%llu (no network, no callback)", DLShort(giftId), count, sendType, sendScene);
-    DLProbeDispatchRoute(config);
     if (giftIDNum) {
         dispatch_async(dispatch_get_main_queue(), ^{
             DLDispatchFakeGift(giftIDNum, count, config);
@@ -322,6 +270,34 @@ static void hook_API_sendGift(id self, SEL _cmd, id giftId, id config, long long
         DLLogAlways(@"[send] giftID not numeric (%@), cannot dispatch fake gift", DLShort(giftId));
     }
     // Deliberately: no orig call (zero real diamonds), no callback invocation.
+}
+
+#pragma mark - gift animation store capture (v0.2.0)
+
+static id (*orig_Store_init)(id, SEL, id, id, id);
+static id hook_Store_init(id self, SEL _cmd, id room, id ctx, id cctx) {
+    id r = orig_Store_init(self, _cmd, room, ctx, cctx);
+    if (r) {
+        gGiftAnimStore = r;
+        DLLogAlways(@"[route] gift animation store captured (init)");
+    }
+    return r;
+}
+
+static void (*orig_Store_didMount)(id, SEL);
+static void hook_Store_didMount(id self, SEL _cmd) {
+    orig_Store_didMount(self, _cmd);
+    gGiftAnimStore = self;
+    DLLogAlways(@"[route] gift animation store captured (didMount)");
+}
+
+static void (*orig_Store_dispatchFake)(id, SEL, id);
+static void hook_Store_dispatchFake(id self, SEL _cmd, id model) {
+    if (!gOurStoreDispatch) {
+        DLLogAlways(@"[route] NATURAL store dispatchFakeGiftViewWithModel: model=%@ giftID=%@ title=%@",
+                    NSStringFromClass([model class]), DLShort(DLGet(model, @"giftID")), DLShort(DLGet(model, @"title")));
+    }
+    orig_Store_dispatchFake(self, _cmd, model);
 }
 
 #pragma mark - settings page hook
@@ -336,7 +312,7 @@ static void hook_SettingsVCDidAppear(id self, SEL _cmd, BOOL animated) {
 
 #pragma mark - install
 
-static BOOL gHookAPI = NO, gHookSettings = NO;
+static BOOL gHookAPI = NO, gHookSettings = NO, gHookStore = NO;
 
 static void DLInstall(void) {
     if ((void *)MSHookMessageEx == NULL) return;
@@ -361,11 +337,30 @@ static void DLInstall(void) {
             }
         }
     }
+    if (!gHookStore) {
+        Class storeCls = NSClassFromString(@"IESLiveRebornGiftAnimationStore");
+        if (storeCls) {
+            SEL initSel = NSSelectorFromString(@"initWithRoom:context:componentContext:");
+            if (class_getInstanceMethod(storeCls, initSel)) {
+                MSHookMessageEx(storeCls, initSel, (IMP)hook_Store_init, (IMP *)&orig_Store_init);
+            }
+            SEL mountSel = NSSelectorFromString(@"componentDidMount");
+            if (class_getInstanceMethod(storeCls, mountSel)) {
+                MSHookMessageEx(storeCls, mountSel, (IMP)hook_Store_didMount, (IMP *)&orig_Store_didMount);
+            }
+            SEL dispSel = NSSelectorFromString(@"dispatchFakeGiftViewWithModel:");
+            if (class_getInstanceMethod(storeCls, dispSel)) {
+                MSHookMessageEx(storeCls, dispSel, (IMP)hook_Store_dispatchFake, (IMP *)&orig_Store_dispatchFake);
+            }
+            gHookStore = YES;
+            DLLogAlways(@"[install] gift animation store hooks installed");
+        }
+    }
 }
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        DLLogAlways(@"[init] DouyinLiveGift v0.1.4 loaded, app=%@",
+        DLLogAlways(@"[init] DouyinLiveGift v0.2.0 loaded, app=%@",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?");
         for (NSInteger t = 3; t <= 240; t += 12) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });

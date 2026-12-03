@@ -397,12 +397,31 @@ static UIImage *DLRowIcon(NSString *symbol, UIColor *bg) {
     tv.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     tv.text = DLLogText().length ? DLLogText() : @"（暂无日志）";
     [vc.view addSubview:tv];
-    vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain target:self action:@selector(copyLog)];
+    UIBarButtonItem *copyItem = [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain target:self action:@selector(copyLog)];
+    UIBarButtonItem *exportItem = [[UIBarButtonItem alloc] initWithTitle:@"导出" style:UIBarButtonItemStylePlain target:self action:@selector(exportLog)];
+    vc.navigationItem.rightBarButtonItems = @[exportItem, copyItem];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (void)copyLog {
     [UIPasteboard generalPasteboard].string = DLLogText();
+}
+
+// v0.2.0: share the log file itself via the system share sheet, so the user
+// can send the whole .txt out in one tap instead of copy-pasting in chunks.
+- (void)exportLog {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *path = [docs stringByAppendingPathComponent:@"DouyinLiveGiftLog.txt"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [DLLogText() writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    UIViewController *top = self.navigationController.topViewController ?: self;
+    avc.popoverPresentationController.sourceView = top.view;
+    avc.popoverPresentationController.sourceRect = CGRectMake(top.view.bounds.size.width - 60, 60, 1, 1);
+    [top presentViewController:avc animated:YES completion:nil];
 }
 
 @end
