@@ -3,10 +3,18 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 /// Timestamped diagnostics log -> Documents/DouyinLiveGiftLog.txt (+ pasteboard on demand).
 void DLLogAlways(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 NSString *DLLogText(void);
 void DLLogClear(void);
+/// Present the settings page from wherever we are (settings item tap).
+void DLPresentSettings(void);
+#ifdef __cplusplus
+}
+#endif
 
 @interface DLDiag : NSObject
 + (void)recordSettingsProbe:(NSString *)text;
@@ -24,8 +32,5 @@ void DLLogClear(void);
 @property (class, nonatomic, copy) NSArray<NSDictionary *> *capturedGifts; // 捕获库
 + (void)resetSession;
 @end
-
-/// Present the settings page from wherever we are (settings item tap).
-void DLPresentSettings(void);
 
 NS_ASSUME_NONNULL_END
