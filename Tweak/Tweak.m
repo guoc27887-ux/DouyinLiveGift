@@ -112,6 +112,19 @@ static NSString *DLToString(id v) {
     return nil;
 }
 
+/// HTSLiveImage-style object -> a URL string (urlList[0] / uri / url ...).
+static NSString *DLImageURLString(id imageObj) {
+    if (!imageObj) return nil;
+    NSString *s = DLToString(imageObj);
+    if (s) return s;
+    id urlList = DLPick(imageObj, @[@"urlList", @"urls", @"url_list", @"imageUrlList"]);
+    if ([urlList isKindOfClass:[NSArray class]] && [urlList count]) {
+        NSString *u = DLToString([urlList firstObject]);
+        if (u) return u;
+    }
+    return DLToString(DLPick(imageObj, @[@"uri", @"url", @"imageURL", @"src", @"webpUrl"]));
+}
+
 #pragma mark - fake gift dispatch
 
 static NSMutableDictionary<NSNumber *, NSMutableDictionary *> *gCombo; // giftID -> {total, last}
@@ -127,11 +140,28 @@ static void DLDispatchFakeGift(NSNumber *giftID, long long count, id config) {
     id giftObj = DLPick(config, @[@"gift", @"giftItem", @"giftModel", @"item"]);
     id metaSource = giftObj ?: config;
     NSString *title = DLToString(DLPick(metaSource, @[@"giftName", @"name", @"title", @"giftTitle"]));
-    NSString *icon = DLToString(DLPick(metaSource, @[@"icon", @"iconUrl", @"iconURL", @"iconImage", @"imageUrl", @"imageURL", @"giftIcon", @"staticIcon"]));
-    NSString *bg = DLToString(DLPick(metaSource, @[@"backgroundImage", @"effectImage", @"bgImage", @"image"]));
+    NSString *desc = DLToString(DLPick(metaSource, @[@"describe", @"desc", @"giftDescribe"]));
+    // v0.1.4: gift.icon / gift.image are HTSLiveImage objects, not strings;
+    // dig the URL out of the image object (and learn its fields once).
+    id iconObj = DLPick(metaSource, @[@"icon"]);
+    if (iconObj && !DLToString(iconObj)) DLDumpOnce(iconObj, @"gift-icon-image");
+    NSString *icon = DLImageURLString(iconObj);
+    if (!icon) icon = DLImageURLString(DLPick(metaSource, @[@"image"]));
+    if (!icon) {
+        id params = DLGet(config, @"params");
+        if ([params isKindOfClass:[NSDictionary class]]) icon = DLToString([params objectForKey:@"gift_icon"]);
+    }
+    NSString *bg = DLImageURLString(DLPick(metaSource, @[@"webpImage"]));
     long long price = DLToLongLong(DLPick(metaSource, @[@"price", @"diamondCount", @"diamond", @"giftPrice", @"cost", @"unitDiamond", @"diamondPrice"]));
     long long duration = DLToLongLong(DLPick(metaSource, @[@"duration", @"effectDuration", @"playDuration"]));
+    // v0.1.4: the config carries toUsers (plural); up to v0.1.3 only the
+    // singular key was read and always missed, leaving the model's
+    // userID/secUserID empty.
     id toUser = DLPick(config, @[@"toUser", @"targetUser", @"receiver"]);
+    if (!toUser) {
+        id toUsers = DLGet(config, @"toUsers");
+        if ([toUsers isKindOfClass:[NSArray class]] && [toUsers count]) toUser = [toUsers firstObject];
+    }
     NSString *toUserID = DLToString(DLPick(toUser ?: config, @[@"userID", @"userId", @"uid", @"id"]));
     NSString *toSecUserID = DLToString(DLPick(toUser ?: config, @[@"secUserID", @"secUserId", @"secUID", @"secUid"]));
 
@@ -155,6 +185,7 @@ static void DLDispatchFakeGift(NSNumber *giftID, long long count, id config) {
     if (!model) { DLLogAlways(@"[fake] param model alloc failed"); return; }
     DLSet(model, @"giftID", giftID);
     if (title) DLSet(model, @"title", title);
+    if (desc) DLSet(model, @"describe", desc);
     if (icon) DLSet(model, @"iconImage", icon);
     if (bg) DLSet(model, @"backgroundImage", bg);
     DLSet(model, @"comboCount", @(comboTotal));
@@ -215,8 +246,15 @@ static void DLProbeDispatchRoute(id config) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         DLLogAlways(@"[probe] scan begin");
         @try {
+            // v0.1.4: NAME-FIRST scan. v0.1.2/v0.1.3 introspected the method
+            // lists of all ~232k classes and the app died mid-scan (log stops
+            // right after "scan begin", "scan done" never appears). Now only
+            // class names are compared for every class (cheap, no
+            // realization), and method lists are copied solely for the
+            // handful of name-matched candidates.
             NSMutableString *owners = [NSMutableString stringWithString:@"[probe] dispatchFakeGiftViewWithModel: owners:"];
-            NSMutableString *fakeClasses = [NSMutableString stringWithString:@"[probe] FakeGift classes:"];
+            NSMutableString *fakeClasses = [NSMutableString stringWithString:@"[probe] gift-route candidate classes:"];
+            SEL targetSel = NSSelectorFromString(@"dispatchFakeGiftViewWithModel:");
             int total = objc_getClassList(NULL, 0);
             if (total > 0) {
                 Class *classes = (Class *)malloc(sizeof(Class) * total);
@@ -225,22 +263,30 @@ static void DLProbeDispatchRoute(id config) {
                     const char *name = class_getName(classes[i]);
                     if (!name) continue;
                     NSString *clsName = @(name);
-                    if ([clsName containsString:@"FakeGift"]) {
-                        unsigned int mc = 0;
-                        Method *methods = class_copyMethodList(classes[i], &mc);
-                        NSMutableArray *sels = [NSMutableArray array];
-                        for (unsigned int j = 0; j < mc; j++) [sels addObject:NSStringFromSelector(method_getName(methods[j]))];
-                        if (methods) free(methods);
-                        unsigned int imc = 0;
-                        Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
-                        for (unsigned int j = 0; j < imc; j++) [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(method_getName(imethods[j]))]];
-                        if (imethods) free(imethods);
-                        [fakeClasses appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
+                    if (![clsName containsString:@"FakeGift"] &&
+                        ![clsName containsString:@"RebornGift"] &&
+                        ![clsName containsString:@"GiftAnimation"]) continue;
+                    unsigned int mc = 0;
+                    Method *methods = class_copyMethodList(classes[i], &mc);
+                    NSMutableArray *sels = [NSMutableArray array];
+                    BOOL isInstanceOwner = NO;
+                    for (unsigned int j = 0; j < mc; j++) {
+                        SEL s = method_getName(methods[j]);
+                        if (s == targetSel) isInstanceOwner = YES;
+                        [sels addObject:NSStringFromSelector(s)];
                     }
-                    if (class_getInstanceMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:")) ||
-                        class_getClassMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:"))) {
-                        [owners appendFormat:@" %@", clsName];
+                    if (methods) free(methods);
+                    unsigned int imc = 0;
+                    Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
+                    BOOL isClassOwner = NO;
+                    for (unsigned int j = 0; j < imc; j++) {
+                        SEL s = method_getName(imethods[j]);
+                        if (s == targetSel) isClassOwner = YES;
+                        [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(s)]];
                     }
+                    if (imethods) free(imethods);
+                    if (isInstanceOwner || isClassOwner) [owners appendFormat:@" %@", clsName];
+                    [fakeClasses appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
                 }
                 free(classes);
             }
@@ -319,7 +365,7 @@ static void DLInstall(void) {
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        DLLogAlways(@"[init] DouyinLiveGift v0.1.3 loaded, app=%@",
+        DLLogAlways(@"[init] DouyinLiveGift v0.1.4 loaded, app=%@",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?");
         for (NSInteger t = 3; t <= 240; t += 12) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });
