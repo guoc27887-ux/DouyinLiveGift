@@ -144,6 +144,72 @@ static void DLMaybeAlertLater(void) {
     });
 }
 
+#pragma mark - FakeGiftView structure dump (route used by the reference tweak)
+
+static BOOL gDumped = NO;
+
+static void DLDumpClassShape(Class cls, NSString *label) {
+    if (!cls) { DLLog([NSString stringWithFormat:@"[FAKEVIEW] %@ not loaded yet", label]); return; }
+    NSMutableString *out = [NSMutableString stringWithFormat:@"[FAKEVIEW] %@ properties:", label];
+    unsigned int pc = 0;
+    objc_property_t *props = class_copyPropertyList(cls, &pc);
+    for (unsigned int i = 0; i < pc; i++) {
+        [out appendFormat:@"\n    %@ %s", [NSString stringWithUTF8String:property_getName(props[i])], property_getAttributes(props[i])];
+    }
+    if (props) free(props);
+    unsigned int ic = 0;
+    Ivar *ivars = class_copyIvarList(cls, &ic);
+    if (ic > 0) {
+        [out appendString:@"\n  ivars:"];
+        for (unsigned int i = 0; i < ic; i++) {
+            [out appendFormat:@"\n    %s %s", ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i]) ?: ""];
+        }
+    }
+    if (ivars) free(ivars);
+    unsigned int mc = 0;
+    Method *methods = class_copyMethodList(cls, &mc);
+    if (mc > 0) {
+        [out appendString:@"\n  methods:"];
+        for (unsigned int i = 0; i < mc && i < 40; i++) {
+            [out appendFormat:@"\n    %@", NSStringFromSelector(method_getName(methods[i]))];
+        }
+    }
+    if (methods) free(methods);
+    DLLog(out);
+}
+
+static void DLFakeViewDump(void) {
+    if (gDumped) return;
+    Class paramCls = NSClassFromString(@"IESLiveCreateFakeGiftViewParamModel");
+    Class implCls = NSClassFromString(@"IESLiveCreateFakeGiftViewMethodImpl");
+    if (!paramCls && !implCls) return;
+    gDumped = YES;
+    DLDumpClassShape(paramCls, @"IESLiveCreateFakeGiftViewParamModel");
+    DLDumpClassShape(implCls, @"IESLiveCreateFakeGiftViewMethodImpl");
+    // Who implements dispatchGiftMessage: ? (targeted scan: live/gift classes only)
+    SEL dispatchSel = NSSelectorFromString(@"dispatchGiftMessage:");
+    NSMutableArray<NSString *> *owners = [NSMutableArray array];
+    int total = objc_getClassList(NULL, 0);
+    if (total > 0) {
+        Class *classes = (__unsafe_unretained Class *)malloc(sizeof(Class) * total);
+        if (classes) {
+            objc_getClassList(classes, total);
+            for (int i = 0; i < total && owners.count < 20; i++) {
+                @autoreleasepool {
+                    NSString *name = NSStringFromClass(classes[i]);
+                    if ([name containsString:@"Gift"] || [name containsString:@"Live"]) {
+                        if (class_getInstanceMethod(classes[i], dispatchSel)) {
+                            [owners addObject:name];
+                        }
+                    }
+                }
+            }
+            free(classes);
+        }
+    }
+    DLLog([NSString stringWithFormat:@"[FAKEVIEW] dispatchGiftMessage: owners (gift/live classes): %@", [owners componentsJoinedByString:@", "]]);
+}
+
 #pragma mark - install
 
 static BOOL DLHookOne(Class cls, SEL sel, IMP hook, IMP *orig, BOOL isClassMethod) {
@@ -175,11 +241,12 @@ static void DLInstall(void) {
         loggedOnce = YES;
         DLLog(@"[install] all 4 hooks installed");
     }
+    DLFakeViewDump();
 }
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        gLog = [NSMutableString stringWithFormat:@"DouyinLiveGift probe v0.0.2 (capture)\napp=%@ ios=%@\n",
+        gLog = [NSMutableString stringWithFormat:@"DouyinLiveGift probe v0.0.3 (capture + fakeview dump)\napp=%@ ios=%@\n",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?",
             [[UIDevice currentDevice] systemVersion]];
         // Live classes load lazily; retry installation for ~5 minutes.
