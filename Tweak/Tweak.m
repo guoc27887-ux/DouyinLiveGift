@@ -1,19 +1,116 @@
-// DouyinLiveGift probe v0.0.1
-// Read-only runtime search: enumerates loaded classes and their methods,
-// looking for gift-send entry points (selectors containing "sendgift",
-// e.g. sendGiftWithGiftId:config:count:...). Writes matches to the
-// sandbox Documents folder, copies the report to the pasteboard, and
-// shows a one-time alert when the first match is found. It does NOT
-// hook or modify anything.
+// DouyinLiveGift probe v0.0.2 (capture probe)
+// Log-only hooks on the live gift-send chain. Real gifts still send and
+// deduct normally; the probe only records:
+//   1. IESLiveSendGiftAPIImpl -sendGiftWithGiftId:config:count:sendType:sendScene:extra:callback:
+//      -> argument classes/values + a shallow dump of the config object
+//   2. IESLiveGiveGiftStore -sendGift:config:count:sendType:sendScene:traceTool:extraParams:callback:
+//   3. IESLiveGiveGiftStore -createGiftFakeGiftMessagesWithToUser:sendGiftResponseData:...
+//      -> the REAL success response object (class + property dump), which is
+//         what a local-send implementation must fabricate
+//   4. HTSLiveGiftMessage +messagesGiftSendResponseData:sendUser:toUser:room:...
+// Output: sandbox Documents/DouyinLiveGiftProbe.txt (+ pasteboard, one alert).
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <substrate.h>
 
 static NSString * const kProbeFileName = @"DouyinLiveGiftProbe.txt";
+static NSMutableString *gLog;
 static BOOL gAlertShown = NO;
-static NSMutableSet<NSString *> *gFound;       // "Class|-sel" dedup keys
-static NSMutableArray<NSString *> *gLines;     // report lines
-static NSInteger gLastClassCount = 0;
-static NSInteger gScanIndex = 0;
+static BOOL gCaptured = NO;
+static void DLMaybeAlertLater(void);
+
+static void DLFlush(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        @synchronized (gLog) {
+            [gLog writeToFile:[docs stringByAppendingPathComponent:kProbeFileName] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [UIPasteboard generalPasteboard].string = gLog;
+        }
+    });
+}
+
+static void DLLog(NSString *line) {
+    @synchronized (gLog) {
+        [gLog appendFormat:@"%@\n", line];
+    }
+    DLFlush();
+}
+
+static NSString *DLShortDesc(id obj) {
+    if (!obj) return @"(nil)";
+    if ([obj isKindOfClass:[NSString class]] || [obj isKindOfClass:[NSNumber class]]) {
+        NSString *s = [obj description];
+        if (s.length > 120) s = [[s substringToIndex:120] stringByAppendingString:@"..."];
+        return [NSString stringWithFormat:@"%@(%@)", NSStringFromClass([obj class]), s];
+    }
+    if ([obj isKindOfClass:[NSArray class]]) return [NSString stringWithFormat:@"NSArray(count=%lu)", (unsigned long)[obj count]];
+    if ([obj isKindOfClass:[NSDictionary class]]) return [NSString stringWithFormat:@"NSDictionary(keys=%@)", [[obj allKeys] componentsJoinedByString:@","]];
+    return NSStringFromClass([obj class]);
+}
+
+// Shallow property dump: property name -> short desc of its value.
+static NSString *DLDumpProps(id obj) {
+    if (!obj) return @"(nil)";
+    NSMutableString *out = [NSMutableString stringWithFormat:@"<%@>", NSStringFromClass([obj class])];
+    unsigned int count = 0;
+    objc_property_t *props = class_copyPropertyList([obj class], &count);
+    for (unsigned int i = 0; i < count && i < 48; i++) {
+        const char *name = property_getName(props[i]);
+        NSString *key = [NSString stringWithUTF8String:name];
+        id value = nil;
+        @try { value = [obj valueForKey:key]; } @catch (id e) { value = nil; }
+        if (value) [out appendFormat:@"\n    %@ = %@", key, DLShortDesc(value)];
+    }
+    if (props) free(props);
+    return out;
+}
+
+#pragma mark - hook: API layer
+
+static void (*orig_API_sendGift)(id, SEL, id, id, long long, long long, unsigned long long, id, id);
+static void hook_API_sendGift(id self, SEL _cmd, id giftId, id config, long long count, long long sendType, unsigned long long sendScene, id extra, id callback) {
+    gCaptured = YES;
+    DLLog([NSString stringWithFormat:@"\n[SEND-API] giftId=%@ count=%lld sendType=%lld sendScene=%llu extra=%@ callback=%@",
+           DLShortDesc(giftId), count, sendType, sendScene, DLShortDesc(extra), callback ? @"<block>" : @"(nil)"]);
+    DLLog([NSString stringWithFormat:@"[SEND-API config] %@", DLDumpProps(config)]);
+    orig_API_sendGift(self, _cmd, giftId, config, count, sendType, sendScene, extra, callback);
+    DLMaybeAlertLater();
+}
+
+#pragma mark - hook: store layer
+
+static void (*orig_Store_sendGift)(id, SEL, id, id, long long, long long, unsigned long long, id, id, id);
+static void hook_Store_sendGift(id self, SEL _cmd, id gift, id config, long long count, long long sendType, unsigned long long sendScene, id traceTool, id extraParams, id callback) {
+    DLLog([NSString stringWithFormat:@"\n[SEND-STORE] gift=%@ count=%lld sendType=%lld sendScene=%llu extraParams=%@",
+           DLShortDesc(gift), count, sendType, sendScene, DLShortDesc(extraParams)]);
+    DLLog([NSString stringWithFormat:@"[SEND-STORE gift dump] %@", DLDumpProps(gift)]);
+    DLLog([NSString stringWithFormat:@"[SEND-STORE config dump] %@", DLDumpProps(config)]);
+    orig_Store_sendGift(self, _cmd, gift, config, count, sendType, sendScene, traceTool, extraParams, callback);
+}
+
+static id (*orig_Store_fakeMsgs)(id, SEL, id, id, id, id, id);
+static id hook_Store_fakeMsgs(id self, SEL _cmd, id toUser, id responseData, id extraData, id giftID, id traceTool) {
+    DLLog([NSString stringWithFormat:@"\n[FAKE-MSG-FACTORY] toUser=%@ giftID=%@", DLShortDesc(toUser), DLShortDesc(giftID)]);
+    DLLog([NSString stringWithFormat:@"[RESPONSE dump] %@", DLDumpProps(responseData)]);
+    DLLog([NSString stringWithFormat:@"[RESPONSE extraData] %@", DLDumpProps(extraData)]);
+    id result = orig_Store_fakeMsgs(self, _cmd, toUser, responseData, extraData, giftID, traceTool);
+    DLLog([NSString stringWithFormat:@"[FAKE-MSG-FACTORY result] %@", DLShortDesc(result)]);
+    if ([result isKindOfClass:[NSArray class]] && [result count] > 0) {
+        DLLog([NSString stringWithFormat:@"[GIFT-MESSAGE dump] %@", DLDumpProps([result firstObject])]);
+    }
+    return result;
+}
+
+static id (*orig_Msg_messages)(id, SEL, id, id, id, id, id, id, id);
+static id hook_Msg_messages(id self, SEL _cmd, id responseData, id sendUser, id toUser, id room, id extraData, id giftID, id traceTool) {
+    DLLog([NSString stringWithFormat:@"\n[MSG-BUILDER] giftID=%@", DLShortDesc(giftID)]);
+    DLLog([NSString stringWithFormat:@"[MSG-BUILDER response dump] %@", DLDumpProps(responseData)]);
+    DLLog([NSString stringWithFormat:@"[MSG-BUILDER sendUser dump] %@", DLDumpProps(sendUser)]);
+    DLLog([NSString stringWithFormat:@"[MSG-BUILDER room dump] %@", DLDumpProps(room)]);
+    return orig_Msg_messages(self, _cmd, responseData, sendUser, toUser, room, extraData, giftID, traceTool);
+}
+
+#pragma mark - alert
 
 static UIWindow *DLKeyWindow(void) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
@@ -25,96 +122,69 @@ static UIWindow *DLKeyWindow(void) {
     return nil;
 }
 
-static UIViewController *DLTopViewController(UIViewController *vc) {
+static UIViewController *DLTopVC(UIViewController *vc) {
     if (!vc) return nil;
     while (vc.presentedViewController) vc = vc.presentedViewController;
-    if ([vc isKindOfClass:[UINavigationController class]]) return DLTopViewController([(UINavigationController *)vc visibleViewController]);
-    if ([vc isKindOfClass:[UITabBarController class]]) return DLTopViewController([(UITabBarController *)vc selectedViewController]);
+    if ([vc isKindOfClass:[UINavigationController class]]) return DLTopVC([(UINavigationController *)vc visibleViewController]);
+    if ([vc isKindOfClass:[UITabBarController class]]) return DLTopVC([(UITabBarController *)vc selectedViewController]);
     return vc;
 }
 
-static void DLWriteReport(void) {
-    NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
-    NSMutableString *r = [NSMutableString stringWithFormat:@"DouyinLiveGift probe v0.0.1\napp=%@ ios=%@ scans=%ld classes=%ld matches=%lu\n\n",
-        appVer, [[UIDevice currentDevice] systemVersion], (long)gScanIndex, (long)gLastClassCount, (unsigned long)gLines.count];
-    for (NSString *line in gLines) [r appendFormat:@"%@\n", line];
-    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    [r writeToFile:[docs stringByAppendingPathComponent:kProbeFileName] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    [UIPasteboard generalPasteboard].string = r;
-}
-
-static void DLMaybeAlert(void) {
-    if (gAlertShown || gLines.count == 0) return;
-    gAlertShown = YES;
-    UIWindow *window = DLKeyWindow();
-    UIViewController *top = DLTopViewController(window.rootViewController);
-    if (!top) { gAlertShown = NO; return; }
-    NSString *msg = [NSString stringWithFormat:@"找到 %lu 条 sendGift 相关方法，报告已复制到剪贴板，粘贴发给 Muse；文件也在沙盒 Documents/%@。如果还没进直播间，进任意直播间再等半分钟，报告会自动更新。", (unsigned long)gLines.count, kProbeFileName];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"送礼方法探针完成" message:msg preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [top presentViewController:alert animated:YES completion:nil];
-}
-
-static void DLScanOneClass(Class cls, BOOL isMeta) {
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
-    if (!methods) return;
-    NSString *clsName = NSStringFromClass(cls);
-    for (unsigned int i = 0; i < count; i++) {
-        @autoreleasepool {
-            SEL sel = method_getName(methods[i]);
-            NSString *selName = NSStringFromSelector(sel);
-            NSString *low = selName.lowercaseString;
-            BOOL hit = [low containsString:@"sendgift"] || ([low containsString:@"gift"] && [low containsString:@"send"]);
-            if (hit) {
-                NSString *key = [NSString stringWithFormat:@"%@|%@%@", clsName, isMeta ? @"+" : @"-", selName];
-                @synchronized (gFound) {
-                    if (![gFound containsObject:key]) {
-                        [gFound addObject:key];
-                        const char *types = method_getTypeEncoding(methods[i]);
-                        NSString *line = [NSString stringWithFormat:@"%@ %@%@  types=%s", clsName, isMeta ? @"+" : @"-", selName, types ?: ""];
-                        [gLines addObject:line];
-                    }
-                }
-            }
-        }
-    }
-    free(methods);
-}
-
-static void DLScan(void) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        int total = objc_getClassList(NULL, 0);
-        if (total <= 0) return;
-        // Skip rescanning when almost no new classes were loaded.
-        if (gLastClassCount > 0 && labs(total - gLastClassCount) < 50 && gScanIndex > 0) return;
-        gLastClassCount = total;
-        gScanIndex++;
-        Class *classes = (__unsafe_unretained Class *)malloc(sizeof(Class) * total);
-        if (!classes) return;
-        objc_getClassList(classes, total);
-        for (int i = 0; i < total; i++) {
-            @autoreleasepool {
-                DLScanOneClass(classes[i], NO);
-                DLScanOneClass(object_getClass(classes[i]), YES);
-            }
-        }
-        free(classes);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            DLWriteReport();
-            DLMaybeAlert();
-        });
+static void DLMaybeAlertLater(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gAlertShown || !gCaptured) return;
+        gAlertShown = YES;
+        UIViewController *top = DLTopVC(DLKeyWindow().rootViewController);
+        if (!top) { gAlertShown = NO; return; }
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已捕获一次送礼"
+            message:@"送礼参数和成功回包已记录并复制到剪贴板，粘贴发给 Muse；文件也在沙盒 Documents/DouyinLiveGiftProbe.txt。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [top presentViewController:alert animated:YES completion:nil];
     });
+}
+
+#pragma mark - install
+
+static BOOL DLHookOne(Class cls, SEL sel, IMP hook, IMP *orig, BOOL isClassMethod) {
+    if (!cls) return NO;
+    Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    MSHookMessageEx(cls, sel, hook, orig);
+    return YES;
+}
+
+static BOOL gHooked1 = NO, gHooked2 = NO, gHooked3 = NO, gHooked4 = NO;
+
+static void DLInstall(void) {
+    if ((void *)MSHookMessageEx == NULL) { DLLog(@"[install] substrate unavailable"); return; }
+    if (!gHooked1) gHooked1 = DLHookOne(NSClassFromString(@"IESLiveSendGiftAPIImpl"),
+        NSSelectorFromString(@"sendGiftWithGiftId:config:count:sendType:sendScene:extra:callback:"),
+        (IMP)hook_API_sendGift, (IMP *)&orig_API_sendGift, NO);
+    if (!gHooked2) gHooked2 = DLHookOne(NSClassFromString(@"IESLiveGiveGiftStore"),
+        NSSelectorFromString(@"sendGift:config:count:sendType:sendScene:traceTool:extraParams:callback:"),
+        (IMP)hook_Store_sendGift, (IMP *)&orig_Store_sendGift, NO);
+    if (!gHooked3) gHooked3 = DLHookOne(NSClassFromString(@"IESLiveGiveGiftStore"),
+        NSSelectorFromString(@"createGiftFakeGiftMessagesWithToUser:sendGiftResponseData:extraData:giftIDForSendRequest:traceTool:"),
+        (IMP)hook_Store_fakeMsgs, (IMP *)&orig_Store_fakeMsgs, NO);
+    if (!gHooked4) gHooked4 = DLHookOne(NSClassFromString(@"HTSLiveGiftMessage"),
+        NSSelectorFromString(@"messagesGiftSendResponseData:sendUser:toUser:room:extraData:giftIDForSendRequest:traceTool:"),
+        (IMP)hook_Msg_messages, (IMP *)&orig_Msg_messages, YES);
+    static BOOL loggedOnce = NO;
+    if (!loggedOnce && gHooked1 && gHooked2 && gHooked3 && gHooked4) {
+        loggedOnce = YES;
+        DLLog(@"[install] all 4 hooks installed");
+    }
 }
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        gFound = [NSMutableSet set];
-        gLines = [NSMutableArray array];
-        // First scan soon after launch; then keep rescanning for ~5 minutes
-        // so classes that load only when entering a live room get caught.
-        for (NSInteger t = 6; t <= 300; t += 18) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLScan(); });
+        gLog = [NSMutableString stringWithFormat:@"DouyinLiveGift probe v0.0.2 (capture)\napp=%@ ios=%@\n",
+            [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?",
+            [[UIDevice currentDevice] systemVersion]];
+        // Live classes load lazily; retry installation for ~5 minutes.
+        for (NSInteger t = 3; t <= 300; t += 15) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });
         }
     }
 }

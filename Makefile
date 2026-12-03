@@ -11,6 +11,7 @@ TWEAK_NAME = DouyinLiveGift
 DouyinLiveGift_FILES = Tweak/Tweak.m
 DouyinLiveGift_CFLAGS = -fobjc-arc
 DouyinLiveGift_FRAMEWORKS = Foundation UIKit CoreGraphics
+DouyinLiveGift_WEAK_FRAMEWORKS = CydiaSubstrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
