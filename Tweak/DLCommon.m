@@ -3,12 +3,18 @@
 
 static NSMutableString *gLogText;
 static dispatch_queue_t gLogQueue;
+static NSFileHandle *gLogHandle;
 
 static NSString *DLLogFilePath(void) {
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     return [docs stringByAppendingPathComponent:@"DouyinLiveGiftLog.txt"];
 }
 
+// v0.1.3: persistent append logging. The previous design kept the log only in
+// memory and rewrote the whole file per line, so a crash + relaunch wiped the
+// crashed session's log. Now the file survives across launches: at startup we
+// load its tail back, rewrite it once (bounded), then append each line
+// synchronously so the last line before a crash is on disk.
 void DLLogAlways(NSString *format, ...) {
     va_list args;
     va_start(args, format);
@@ -19,16 +25,29 @@ void DLLogAlways(NSString *format, ...) {
     dispatch_once(&once, ^{
         fmt = [[NSDateFormatter alloc] init];
         fmt.dateFormat = @"HH:mm:ss";
-        gLogText = [NSMutableString string];
         gLogQueue = dispatch_queue_create("com.sahil.douyinlivegift.log", DISPATCH_QUEUE_SERIAL);
+        NSString *path = DLLogFilePath();
+        NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        gLogText = [NSMutableString string];
+        if (existing.length) {
+            if (existing.length > 60000) existing = [existing substringFromIndex:existing.length - 60000];
+            [gLogText appendString:existing];
+            if (![existing hasSuffix:@"\n"]) [gLogText appendString:@"\n"];
+        }
+        [gLogText writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        gLogHandle = [NSFileHandle fileHandleForWritingAtPath:path];
+        [gLogHandle seekToEndOfFile];
     });
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [fmt stringFromDate:[NSDate date]], msg];
-    dispatch_async(gLogQueue, ^{
+    dispatch_sync(gLogQueue, ^{
         [gLogText appendString:line];
         if (gLogText.length > 60000) {
             [gLogText deleteCharactersInRange:NSMakeRange(0, gLogText.length - 60000)];
         }
-        [gLogText writeToFile:DLLogFilePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        @try {
+            [gLogHandle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+            [gLogHandle synchronizeFile];
+        } @catch (id e) {}
     });
 }
 
@@ -40,9 +59,12 @@ NSString *DLLogText(void) {
 }
 
 void DLLogClear(void) {
-    dispatch_async(gLogQueue, ^{
+    dispatch_sync(gLogQueue, ^{
         [gLogText setString:@""];
-        [@"" writeToFile:DLLogFilePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        @try {
+            [gLogHandle truncateFileAtOffset:0];
+            [gLogHandle synchronizeFile];
+        } @catch (id e) {}
     });
 }
 

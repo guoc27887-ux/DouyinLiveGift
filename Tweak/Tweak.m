@@ -196,44 +196,60 @@ static void DLProbeDispatchRoute(id config) {
     static BOOL done = NO;
     if (done) return;
     done = YES;
-    // gift struct dump
-    id gift = DLGet(config, @"gift");
-    DLDumpOnce(gift, @"gift-struct");
-    // toUsers[0] dump
-    id toUsers = DLGet(config, @"toUsers");
-    if ([toUsers isKindOfClass:[NSArray class]] && [toUsers count]) DLDumpOnce([toUsers firstObject], @"toUser");
+    // v0.1.3: step markers + @try so a crash in the probe leaves a trail
+    // (v0.1.2 crashed the app on gift send; probe is the only new code in
+    // that path, and its log was lost because logging was per-session).
+    DLLogAlways(@"[probe] start");
+    @try {
+        // gift struct dump
+        id gift = DLGet(config, @"gift");
+        DLDumpOnce(gift, @"gift-struct");
+        DLLogAlways(@"[probe] gift dump done");
+        // toUsers[0] dump
+        id toUsers = DLGet(config, @"toUsers");
+        if ([toUsers isKindOfClass:[NSArray class]] && [toUsers count]) DLDumpOnce([toUsers firstObject], @"toUser");
+        DLLogAlways(@"[probe] toUser dump done");
+    } @catch (id e) {
+        DLLogAlways(@"[probe] sync stage exception: %@", e);
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSMutableString *owners = [NSMutableString stringWithString:@"[probe] dispatchFakeGiftViewWithModel: owners:"];
-        NSMutableString *fakeClasses = [NSMutableString stringWithString:@"[probe] FakeGift classes:"];
-        int total = objc_getClassList(NULL, 0);
-        if (total > 0) {
-            Class *classes = (Class *)malloc(sizeof(Class) * total);
-            total = objc_getClassList(classes, total);
-            for (int i = 0; i < total; i++) {
-                const char *name = class_getName(classes[i]);
-                if (!name) continue;
-                NSString *clsName = @(name);
-                if ([clsName containsString:@"FakeGift"]) {
-                    unsigned int mc = 0;
-                    Method *methods = class_copyMethodList(classes[i], &mc);
-                    NSMutableArray *sels = [NSMutableArray array];
-                    for (unsigned int j = 0; j < mc; j++) [sels addObject:NSStringFromSelector(method_getName(methods[j]))];
-                    if (methods) free(methods);
-                    unsigned int imc = 0;
-                    Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
-                    for (unsigned int j = 0; j < imc; j++) [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(method_getName(imethods[j]))]];
-                    if (imethods) free(imethods);
-                    [fakeClasses appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
+        DLLogAlways(@"[probe] scan begin");
+        @try {
+            NSMutableString *owners = [NSMutableString stringWithString:@"[probe] dispatchFakeGiftViewWithModel: owners:"];
+            NSMutableString *fakeClasses = [NSMutableString stringWithString:@"[probe] FakeGift classes:"];
+            int total = objc_getClassList(NULL, 0);
+            if (total > 0) {
+                Class *classes = (Class *)malloc(sizeof(Class) * total);
+                total = objc_getClassList(classes, total);
+                for (int i = 0; i < total; i++) {
+                    const char *name = class_getName(classes[i]);
+                    if (!name) continue;
+                    NSString *clsName = @(name);
+                    if ([clsName containsString:@"FakeGift"]) {
+                        unsigned int mc = 0;
+                        Method *methods = class_copyMethodList(classes[i], &mc);
+                        NSMutableArray *sels = [NSMutableArray array];
+                        for (unsigned int j = 0; j < mc; j++) [sels addObject:NSStringFromSelector(method_getName(methods[j]))];
+                        if (methods) free(methods);
+                        unsigned int imc = 0;
+                        Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
+                        for (unsigned int j = 0; j < imc; j++) [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(method_getName(imethods[j]))]];
+                        if (imethods) free(imethods);
+                        [fakeClasses appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
+                    }
+                    if (class_getInstanceMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:")) ||
+                        class_getClassMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:"))) {
+                        [owners appendFormat:@" %@", clsName];
+                    }
                 }
-                if (class_getInstanceMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:")) ||
-                    class_getClassMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:"))) {
-                    [owners appendFormat:@" %@", clsName];
-                }
+                free(classes);
             }
-            free(classes);
+            DLLogAlways(@"%@", owners);
+            DLLogAlways(@"%@", fakeClasses);
+        } @catch (id e) {
+            DLLogAlways(@"[probe] scan exception: %@", e);
         }
-        DLLogAlways(@"%@", owners);
-        DLLogAlways(@"%@", fakeClasses);
+        DLLogAlways(@"[probe] scan done");
     });
 }
 
@@ -303,7 +319,7 @@ static void DLInstall(void) {
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        DLLogAlways(@"[init] DouyinLiveGift v0.1.0 loaded, app=%@",
+        DLLogAlways(@"[init] DouyinLiveGift v0.1.3 loaded, app=%@",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?");
         for (NSInteger t = 3; t <= 240; t += 12) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });
