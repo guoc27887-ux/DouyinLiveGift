@@ -1,8 +1,8 @@
 Package: com.sahil.douyinlivegift
 Name: 抖音本地刷礼物
-Version: 0.0.3
+Version: 0.1.0
 Architecture: iphoneos-arm64
-Description: 抖音直播间本地刷礼物插件（仅本机显示、零扣真钻）。v0.0.1 为探针版：捕获探针：日志式 hook 送礼链路，记录送礼参数与成功回包结构，不拦截、不修改行为，真实送礼照常扣钻。
+Description: 抖音直播间本地刷礼物插件（仅本机显示、零扣真钻）：原生礼物面板拦截送礼、官方 FakeGiftView 本地播特效、虚拟钻余额、财富等级、观众榜同步、进场横幅播报、稀有礼物捕获库、诊断日志。
 Maintainer: Sahil
 Author: Sahil
 Section: Tweaks

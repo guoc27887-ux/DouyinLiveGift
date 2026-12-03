@@ -8,9 +8,10 @@ DEBUG = 0
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = DouyinLiveGift
-DouyinLiveGift_FILES = Tweak/Tweak.m
-DouyinLiveGift_CFLAGS = -fobjc-arc
-DouyinLiveGift_FRAMEWORKS = Foundation UIKit CoreGraphics
+DouyinLiveGift_FILES = Tweak/Tweak.m Tweak/DLEntry.mm Tweak/DLCommon.m Tweak/DLSettingsVC.m
+DouyinLiveGift_CFLAGS = -fobjc-arc -ITweak
+DouyinLiveGift_CCFLAGS = -std=c++17
+DouyinLiveGift_FRAMEWORKS = Foundation UIKit CoreGraphics QuartzCore
 DouyinLiveGift_WEAK_FRAMEWORKS = CydiaSubstrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
