@@ -472,7 +472,7 @@ static void DLInstall(void) {
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        DLLogAlways(@"[init] DouyinLiveGift v0.2.2 loaded, app=%@",
+        DLLogAlways(@"[init] DouyinLiveGift v0.2.3 loaded, app=%@",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?");
         for (NSInteger t = 3; t <= 240; t += 12) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });

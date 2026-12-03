@@ -11,6 +11,7 @@ typedef NS_ENUM(NSInteger, DLRow) {
     DLRowCaptured,
     DLRowReset,
     DLRowLog,
+    DLRowExportLog,
     DLRowClearLog,
 };
 
@@ -217,7 +218,7 @@ static UIImage *DLRowIcon(NSString *symbol, UIColor *bg) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    switch (section) { case 0: return 5; case 1: return 2; default: return 2; }
+    switch (section) { case 0: return 5; case 1: return 2; default: return 3; }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -233,7 +234,8 @@ static UIImage *DLRowIcon(NSString *symbol, UIColor *bg) {
 - (DLRow)rowForIndexPath:(NSIndexPath *)ip {
     if (ip.section == 0) return (DLRow)ip.row;
     if (ip.section == 1) return ip.row == 0 ? DLRowCaptured : DLRowReset;
-    return ip.row == 0 ? DLRowLog : DLRowClearLog;
+    if (ip.row == 0) return DLRowLog;
+    return ip.row == 1 ? DLRowExportLog : DLRowClearLog;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -316,6 +318,11 @@ static UIImage *DLRowIcon(NSString *symbol, UIColor *bg) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             break;
         }
+        case DLRowExportLog: {
+            cell.textLabel.text = @"导出诊断日志";
+            cell.imageView.image = DLRowIcon(@"square.and.arrow.up.fill", [UIColor systemBlueColor]);
+            break;
+        }
         case DLRowClearLog: {
             cell.textLabel.text = @"清空诊断日志";
             cell.imageView.image = DLRowIcon(@"trash.fill", [UIColor systemGrayColor]);
@@ -356,6 +363,7 @@ static UIImage *DLRowIcon(NSString *symbol, UIColor *bg) {
             break;
         }
         case DLRowLog: [self showLog]; break;
+        case DLRowExportLog: [self exportLog]; break;
         case DLRowClearLog: DLLogClear(); break;
         default: break;
     }
