@@ -189,6 +189,54 @@ static void DLDispatchFakeGift(NSNumber *giftID, long long count, id config) {
     }
 }
 
+
+#pragma mark - v0.1.2 probe (learn the real dispatch route)
+
+static void DLProbeDispatchRoute(id config) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    // gift struct dump
+    id gift = DLGet(config, @"gift");
+    DLDumpOnce(gift, @"gift-struct");
+    // toUsers[0] dump
+    id toUsers = DLGet(config, @"toUsers");
+    if ([toUsers isKindOfClass:[NSArray class]] && [toUsers count]) DLDumpOnce([toUsers firstObject], @"toUser");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSMutableString *owners = [NSMutableString stringWithString:@"[probe] dispatchFakeGiftViewWithModel: owners:"];
+        NSMutableString *fakeClasses = [NSMutableString stringWithString:@"[probe] FakeGift classes:"];
+        int total = objc_getClassList(NULL, 0);
+        if (total > 0) {
+            Class *classes = (Class *)malloc(sizeof(Class) * total);
+            total = objc_getClassList(classes, total);
+            for (int i = 0; i < total; i++) {
+                const char *name = class_getName(classes[i]);
+                if (!name) continue;
+                NSString *clsName = @(name);
+                if ([clsName containsString:@"FakeGift"]) {
+                    unsigned int mc = 0;
+                    Method *methods = class_copyMethodList(classes[i], &mc);
+                    NSMutableArray *sels = [NSMutableArray array];
+                    for (unsigned int j = 0; j < mc; j++) [sels addObject:NSStringFromSelector(method_getName(methods[j]))];
+                    if (methods) free(methods);
+                    unsigned int imc = 0;
+                    Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
+                    for (unsigned int j = 0; j < imc; j++) [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(method_getName(imethods[j]))]];
+                    if (imethods) free(imethods);
+                    [fakeClasses appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
+                }
+                if (class_getInstanceMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:")) ||
+                    class_getClassMethod(classes[i], NSSelectorFromString(@"dispatchFakeGiftViewWithModel:"))) {
+                    [owners appendFormat:@" %@", clsName];
+                }
+            }
+            free(classes);
+        }
+        DLLogAlways(@"%@", owners);
+        DLLogAlways(@"%@", fakeClasses);
+    });
+}
+
 #pragma mark - gift send hook
 
 static void (*orig_API_sendGift)(id, SEL, id, id, long long, long long, unsigned long long, id, id);
@@ -203,6 +251,7 @@ static void hook_API_sendGift(id self, SEL _cmd, id giftId, id config, long long
         return;
     }
     DLLogAlways(@"[send] INTERCEPTED giftID=%@ count=%lld sendType=%lld sendScene=%llu (no network, no callback)", DLShort(giftId), count, sendType, sendScene);
+    DLProbeDispatchRoute(config);
     if (giftIDNum) {
         dispatch_async(dispatch_get_main_queue(), ^{
             DLDispatchFakeGift(giftIDNum, count, config);

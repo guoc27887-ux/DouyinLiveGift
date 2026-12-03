@@ -229,16 +229,15 @@ static NSArray *DLEntry_sectionDataArrayHook(id self, SEL _cmd) {
         }
         gNativeEverSucceeded = YES;
         NSUInteger insertIndex = MIN((NSUInteger)1, sections.count);
+        static BOOL loggedOnce = NO;
         if ([sections isKindOfClass:[NSMutableArray class]]) {
             [(NSMutableArray *)sections insertObject:section atIndex:insertIndex];
-            DLLogAlways(@"设置页原生入口: 已往 sectionDataArray index %lu 原地插入一节",
-                        (unsigned long)insertIndex);
+            if (!loggedOnce) { loggedOnce = YES; DLLogAlways(@"设置页原生入口: 已往 sectionDataArray index %lu 原地插入一节", (unsigned long)insertIndex); }
             return sections;
         }
         NSMutableArray *copy = [sections mutableCopy];
         [copy insertObject:section atIndex:MIN(insertIndex, copy.count)];
-        DLLogAlways(@"设置页原生入口: 已以副本方式在 index %lu 插入一节（数组不可变）",
-                    (unsigned long)insertIndex);
+        if (!loggedOnce) { loggedOnce = YES; DLLogAlways(@"设置页原生入口: 已以副本方式在 index %lu 插入一节（数组不可变，后续读取不再记日志）", (unsigned long)insertIndex); }
         return copy;
     }
 }

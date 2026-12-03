@@ -48,7 +48,7 @@ void DLLogClear(void) {
 
 @implementation DLDiag
 + (void)recordSettingsProbe:(NSString *)text {
-    DLLogAlways(@"[settings-probe] %@", text);
+    // DLEntry already logs the schema via DLLogAlways; keep this silent to avoid duplicates.
 }
 @end
 
