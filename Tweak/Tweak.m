@@ -302,6 +302,41 @@ static void hook_Store_dispatchFake(id self, SEL _cmd, id model) {
     orig_Store_dispatchFake(self, _cmd, model);
 }
 
+#pragma mark - give gift store capture (v0.2.2)
+
+// The live room's gift store: -[IESLiveGiveGiftStore
+// sendGift:count:toUser:params:extraTrack:successCallback:errorCallback:]
+// is the room-level send entry above the API impl we intercept. The store
+// also owns -createGiftFakeGiftMessagesWithToUser:... (the fake public
+// screen message path). Capture the instance pass-through and dump its
+// full method list once so the fake flow can be wired through it.
+static __weak id gGiveGiftStore;
+
+static void (*orig_GGS_sendGift)(id, SEL, id, long long, id, id, id, id, id);
+static void hook_GGS_sendGift(id self, SEL _cmd, id gift, long long count, id toUser, id params, id extraTrack, id successCb, id errorCb) {
+    gGiveGiftStore = self;
+    static BOOL dumped = NO;
+    if (!dumped) {
+        dumped = YES;
+        unsigned int mc = 0;
+        Method *methods = class_copyMethodList(object_getClass(self), &mc);
+        NSMutableArray *sels = [NSMutableArray array];
+        for (unsigned int i = 0; i < mc; i++) [sels addObject:NSStringFromSelector(method_getName(methods[i]))];
+        if (methods) free(methods);
+        unsigned int imc = 0;
+        Method *imethods = class_copyMethodList(object_getClass(object_getClass(self)), &imc);
+        for (unsigned int i = 0; i < imc; i++) [sels addObject:NSStringFromSelector(method_getName(imethods[i]))];
+        if (imethods) free(imethods);
+        [sels sortUsingSelector:@selector(compare:)];
+        DLLogAlways(@"[store] IESLiveGiveGiftStore methods (%u): %@", (unsigned)sels.count, [sels componentsJoinedByString:@", "]);
+        DLDumpOnce(self, @"givegift-store");
+    }
+    DLLogAlways(@"[store] sendGift gift=%@(%@钻) count=%lld toUser=%@",
+                DLShort(DLGet(gift, @"name")), DLShort(DLGet(gift, @"diamondCount")), count,
+                DLShort(DLGet(toUser, @"nickname")));
+    orig_GGS_sendGift(self, _cmd, gift, count, toUser, params, extraTrack, successCb, errorCb);
+}
+
 #pragma mark - balance / rank discovery (v0.2.1)
 
 /// Name-first scan for the gift panel's balance source and the audience
@@ -371,7 +406,7 @@ static void hook_SettingsVCDidAppear(id self, SEL _cmd, BOOL animated) {
 
 #pragma mark - install
 
-static BOOL gHookAPI = NO, gHookSettings = NO, gHookStore = NO, gHookPanel = NO;
+static BOOL gHookAPI = NO, gHookSettings = NO, gHookStore = NO, gHookPanel = NO, gHookGGS = NO;
 
 static void DLInstall(void) {
     if ((void *)MSHookMessageEx == NULL) return;
@@ -424,11 +459,20 @@ static void DLInstall(void) {
             DLLogAlways(@"[install] gift panel probe hook installed");
         }
     }
+    if (!gHookGGS) {
+        Class ggsCls = NSClassFromString(@"IESLiveGiveGiftStore");
+        SEL ggsSel = NSSelectorFromString(@"sendGift:count:toUser:params:extraTrack:successCallback:errorCallback:");
+        if (ggsCls && class_getInstanceMethod(ggsCls, ggsSel)) {
+            MSHookMessageEx(ggsCls, ggsSel, (IMP)hook_GGS_sendGift, (IMP *)&orig_GGS_sendGift);
+            gHookGGS = YES;
+            DLLogAlways(@"[install] give gift store hook installed");
+        }
+    }
 }
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        DLLogAlways(@"[init] DouyinLiveGift v0.2.1 loaded, app=%@",
+        DLLogAlways(@"[init] DouyinLiveGift v0.2.2 loaded, app=%@",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?");
         for (NSInteger t = 3; t <= 240; t += 12) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });
