@@ -131,6 +131,7 @@ static NSString *DLImageURLString(id imageObj) {
 // filled by the capture hooks below; weak so a dead room's store zeroes out.
 static __weak id gGiftAnimStore;
 static BOOL gOurStoreDispatch = NO;
+static void DLProbeBalanceRank(void); // defined further below (v0.2.1)
 
 static NSMutableDictionary<NSNumber *, NSMutableDictionary *> *gCombo; // giftID -> {total, last}
 
@@ -289,6 +290,7 @@ static void hook_Store_didMount(id self, SEL _cmd) {
     orig_Store_didMount(self, _cmd);
     gGiftAnimStore = self;
     DLLogAlways(@"[route] gift animation store captured (didMount)");
+    DLProbeBalanceRank();
 }
 
 static void (*orig_Store_dispatchFake)(id, SEL, id);
@@ -298,6 +300,63 @@ static void hook_Store_dispatchFake(id self, SEL _cmd, id model) {
                     NSStringFromClass([model class]), DLShort(DLGet(model, @"giftID")), DLShort(DLGet(model, @"title")));
     }
     orig_Store_dispatchFake(self, _cmd, model);
+}
+
+#pragma mark - balance / rank discovery (v0.2.1)
+
+/// Name-first scan for the gift panel's balance source and the audience
+/// rank list source. Only class-name string compares for all classes;
+/// method lists are copied solely for keyword-matched candidates.
+static void DLProbeBalanceRank(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        DLLogAlways(@"[probe2] balance/rank scan begin");
+        @try {
+            NSArray<NSString *> *keywords = @[@"Wallet", @"Balance", @"Diamond", @"AudienceRank", @"RankList", @"Contribution", @"DataSharing"];
+            NSMutableString *hits = [NSMutableString stringWithString:@"[probe2] candidate classes:"];
+            int total = objc_getClassList(NULL, 0);
+            if (total > 0) {
+                Class *classes = (Class *)malloc(sizeof(Class) * total);
+                total = objc_getClassList(classes, total);
+                for (int i = 0; i < total; i++) {
+                    const char *name = class_getName(classes[i]);
+                    if (!name) continue;
+                    NSString *clsName = @(name);
+                    if (![clsName containsString:@"Live"]) continue;
+                    BOOL hit = NO;
+                    for (NSString *k in keywords) if ([clsName containsString:k]) { hit = YES; break; }
+                    if (!hit) continue;
+                    unsigned int mc = 0;
+                    Method *methods = class_copyMethodList(classes[i], &mc);
+                    NSMutableArray *sels = [NSMutableArray array];
+                    for (unsigned int j = 0; j < mc && j < 80; j++) [sels addObject:NSStringFromSelector(method_getName(methods[j]))];
+                    if (methods) free(methods);
+                    unsigned int imc = 0;
+                    Method *imethods = class_copyMethodList(object_getClass(classes[i]), &imc);
+                    for (unsigned int j = 0; j < imc && j < 40; j++) [sels addObject:[@"+" stringByAppendingString:NSStringFromSelector(method_getName(imethods[j]))]];
+                    if (imethods) free(imethods);
+                    [hits appendFormat:@"\n    %@ : %@", clsName, [sels componentsJoinedByString:@", "]];
+                }
+                free(classes);
+            }
+            DLLogAlways(@"%@", hits);
+        } @catch (id e) {
+            DLLogAlways(@"[probe2] scan exception: %@", e);
+        }
+        DLLogAlways(@"[probe2] balance/rank scan done");
+    });
+}
+
+static void (*orig_Panel_didShow)(id, SEL);
+static void hook_Panel_didShow(id self, SEL _cmd) {
+    orig_Panel_didShow(self, _cmd);
+    DLLogAlways(@"[probe2] gift panel didShow");
+    DLDumpOnce(self, @"panel-vm");
+    id ds = DLGet(self, @"giftPanelDataSharing");
+    if (ds) DLDumpOnce(ds, @"panel-datasharing");
+    DLProbeBalanceRank();
 }
 
 #pragma mark - settings page hook
@@ -312,7 +371,7 @@ static void hook_SettingsVCDidAppear(id self, SEL _cmd, BOOL animated) {
 
 #pragma mark - install
 
-static BOOL gHookAPI = NO, gHookSettings = NO, gHookStore = NO;
+static BOOL gHookAPI = NO, gHookSettings = NO, gHookStore = NO, gHookPanel = NO;
 
 static void DLInstall(void) {
     if ((void *)MSHookMessageEx == NULL) return;
@@ -356,11 +415,20 @@ static void DLInstall(void) {
             DLLogAlways(@"[install] gift animation store hooks installed");
         }
     }
+    if (!gHookPanel) {
+        Class panelCls = NSClassFromString(@"IESLiveRevenueImpl.IESLiveRebornGiftPanelViewModel");
+        SEL showSel = NSSelectorFromString(@"giftPanelDidShow");
+        if (panelCls && class_getInstanceMethod(panelCls, showSel)) {
+            MSHookMessageEx(panelCls, showSel, (IMP)hook_Panel_didShow, (IMP *)&orig_Panel_didShow);
+            gHookPanel = YES;
+            DLLogAlways(@"[install] gift panel probe hook installed");
+        }
+    }
 }
 
 __attribute__((constructor)) static void DLInit(void) {
     @autoreleasepool {
-        DLLogAlways(@"[init] DouyinLiveGift v0.2.0 loaded, app=%@",
+        DLLogAlways(@"[init] DouyinLiveGift v0.2.1 loaded, app=%@",
             [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?");
         for (NSInteger t = 3; t <= 240; t += 12) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DLInstall(); });
